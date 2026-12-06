@@ -5,13 +5,16 @@ Split:  train on periods <= Dec 2021 (refi wave), test on 2022+ (rate shock / lo
 Sample: keep every prepay; keep 1 in SAMPLE_EVERY non-prepay loan-months with weight SAMPLE_EVERY.
         Weighted fits and weighted aggregates stay unbiased, and ~1M rows fits on a laptop.
 
-Usage (from project root):  python src/model.py      (run seasoning_burnout.py first)
+Usage (from project root):  python src/model.py                      (train through Dec 2021)
+                            python src/model.py --train-end 202212   (recalibration: one year of rate-shock data)
+Non-default --train-end writes every output with a suffix (e.g. _te202212) so runs don't overwrite each other.
 Reads:  data/processed/panel_feat.parquet, orig.parquet, pmms_monthly.parquet
 Features: burnout_itm and itm_streak only act while the loan is in the money, so 2020-21 refi
           history doesn't leak into 2022+ lock-in predictions.
 Writes: models/lgbm.txt, models/logit.joblib, data/processed/model_preds.parquet,
         output/chart6_tracking_by_month.png, chart7_tracking_by_incentive.png, chart8_incentive_response.png
 """
+import argparse
 from pathlib import Path
 import duckdb
 import joblib
@@ -28,7 +31,9 @@ from sklearn.preprocessing import OneHotEncoder, SplineTransformer, StandardScal
 ROOT = Path(__file__).resolve().parents[1]
 PROC, OUT, MODELS = ROOT / "data" / "processed", ROOT / "output", ROOT / "models"
 SAMPLE_EVERY = 10
-TRAIN_END = 202112
+TRAIN_END = 202112          # overridden by --train-end
+TAG = ""                    # output-file suffix for non-default runs
+EVAL_FROM = 202301          # common evaluation window so runs with different splits are comparable
 
 NUM = ["incentive_bp", "loan_age", "burnout_itm", "itm_streak", "rate_vs_12m_low",
        "log_upb", "fico", "ltv", "dti", "num_units", "moy"]
@@ -120,7 +125,7 @@ def fit_logit(tr):
 
 
 def fit_lgbm(tr):
-    # early-stop on 10% of training LOANS held out (in-time); the 2022+ test set is never touched
+    # early-stop on 10% of training LOANS held out (in-time); the test period is never touched
     hold = pd.util.hash_array(tr["loan_id"].to_numpy()) % 10 == 0
     # economic sense enforced: more incentive never slows prepays; more burnout / rates further
     # above their recent low never speed them up
@@ -154,7 +159,9 @@ def agg(df, by, models):
 
 def metrics(df, models):
     rows = []
-    for split, d in [("train <=2021", df[df["train"]]), ("test 2022+", df[~df["train"]])]:
+    splits = [(f"train <={TRAIN_END}", df[df["train"]]), (f"test >{TRAIN_END}", df[~df["train"]]),
+              (f"eval >={EVAL_FROM}", df[df["period"] >= EVAL_FROM])]
+    for split, d in splits:
         by_month = agg(d, "month", models)
         for m in models:
             err = 100 * (by_month[m] - by_month["actual"])
@@ -192,17 +199,18 @@ def charts(df, models, resp):
     fig, ax = plt.subplots(figsize=(11, 5))
     for c in ["actual"] + models:
         ax.plot(t.index, 100 * t[c], label=c, color=colors[c], lw=2 if c == "actual" else 1.6)
-    ax.axvline(pd.Timestamp("2022-01-01"), color="grey", ls="--")
-    ax.text(pd.Timestamp("2022-02-01"), ax.get_ylim()[1] * 0.92, "out-of-time test →", color="grey")
-    ax.set_title("Model tracking: actual vs predicted CPR by month (all four vintages)")
+    split_month = pd.Timestamp(year=TRAIN_END // 100, month=TRAIN_END % 100, day=1) + pd.DateOffset(months=1)
+    ax.axvline(split_month, color="grey", ls="--")
+    ax.text(split_month + pd.DateOffset(months=1), ax.get_ylim()[1] * 0.92, "out-of-time test →", color="grey")
+    ax.set_title(f"Model tracking: actual vs predicted CPR by month (trained through {TRAIN_END})")
     ax.set_ylabel("CPR (%)")
     ax.legend()
     ax.grid(alpha=0.3)
     fig.tight_layout()
-    fig.savefig(OUT / "chart6_tracking_by_month.png", dpi=150)
+    fig.savefig(OUT / f"chart6_tracking_by_month{TAG}.png", dpi=150)
 
     fig, axes = plt.subplots(1, 2, figsize=(13, 5), sharey=True)
-    for ax, (name, d) in zip(axes, [("Train ≤2021", df[df["train"]]), ("Test 2022+", df[~df["train"]])]):
+    for ax, (name, d) in zip(axes, [(f"Train ≤{TRAIN_END}", df[df["train"]]), (f"Test >{TRAIN_END}", df[~df["train"]])]):
         b = agg(d, "bucket", models)
         b = b[b["loans"] >= 0.005 * b["loans"].sum()]   # drop buckets under 0.5% of the split
         for c in ["actual"] + models:
@@ -213,7 +221,7 @@ def charts(df, models, resp):
     axes[0].set_ylabel("CPR (%)")
     axes[0].legend()
     fig.tight_layout()
-    fig.savefig(OUT / "chart7_tracking_by_incentive.png", dpi=150)
+    fig.savefig(OUT / f"chart7_tracking_by_incentive{TAG}.png", dpi=150)
 
     fig, ax = plt.subplots(figsize=(9, 5))
     for m in models:
@@ -224,11 +232,16 @@ def charts(df, models, resp):
     ax.legend()
     ax.grid(alpha=0.3)
     fig.tight_layout()
-    fig.savefig(OUT / "chart8_incentive_response.png", dpi=150)
+    fig.savefig(OUT / f"chart8_incentive_response{TAG}.png", dpi=150)
 
 
 # ---------------------------------------------------------------- main
 def main():
+    global TRAIN_END, TAG
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--train-end", type=int, default=TRAIN_END, help="last training period, YYYYMM")
+    TRAIN_END = ap.parse_args().train_end
+    TAG = "" if TRAIN_END == 202112 else f"_te{TRAIN_END}"
     for d in (OUT, MODELS):
         d.mkdir(exist_ok=True)
     df = load()
@@ -254,10 +267,10 @@ def main():
     imp = pd.Series(lgbm.booster_.feature_importance("gain"), index=FEATURES)
     print("\nLightGBM feature importance (share of gain):\n", (imp / imp.sum()).sort_values(ascending=False).round(3).to_string())
 
-    lgbm.booster_.save_model(str(MODELS / "lgbm.txt"))
-    joblib.dump({"pipe": logit, "med": med}, MODELS / "logit.joblib")
+    lgbm.booster_.save_model(str(MODELS / f"lgbm{TAG}.txt"))
+    joblib.dump({"pipe": logit, "med": med}, MODELS / f"logit{TAG}.joblib")
     df[["loan_id", "period", "month", "train", "w", "prepay_flag", "prev_upb", "prepay_upb", "bucket", "p_logit", "p_lgbm"]] \
-        .to_parquet(PROC / "model_preds.parquet")
+        .to_parquet(PROC / f"model_preds{TAG}.parquet")
 
 
 if __name__ == "__main__":
