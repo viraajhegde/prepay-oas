@@ -8,7 +8,7 @@ An end-to-end agency MBS analytics pipeline on 200,000 Freddie Mac loans:
 - **Refi incentive dominates prepayment.** Speeds are flat at 6–7 CPR when out of the money, climb steeply between +25 and +100bp, and peak at about 44 CPR. Large loans prepay **2.5×** faster than small ones when in the money, and slower when out of the money.
 - **The model tracks a full rate cycle, and a regime change shows where it breaks.** LightGBM trained on the 2019–21 refi wave tracks it closely but overpredicts post-2023 speeds by **4.3 CPR points**: lock-in at 200–300bp out of the money never appears in that training data. Retraining with one year of rate-shock data cuts the bias to **0.7 points** (RMSE from 4.3 to 1.1).
 - **Pricing on Hull-White paths shows negative convexity.** For a 6.0% pool at 101: OAS **25.7bp**, of which the borrower's option costs **60.5bp** of an 86bp static spread. Effective duration is 3.78 and convexity **−2.27**. Down 200bp the pool gains 3.4 points while a non-callable equivalent gains 27.4, and WAL swings from 1.9 to 10.5 years.
-
+![Negative convexity](output/chart10_price_vs_shift.png)
 
 ---
 
